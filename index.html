@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Suite Bibliográfica PRO (Corrección Cortes de Línea)</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-fade-in {
+            animation: fadeIn 0.4s ease-out;
+        }
+    </style>
+</head>
+<body class="bg-slate-100 font-sans text-slate-800">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+
+        const SearchIcon = () => (
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+        );
+
+        // ==========================================
+        // 1. ANALIZADOR DE REFERENCIAS (CORREGIDO: CELDAS ROTAS)
+        // ==========================================
+        const AnalizadorReferencias = () => {
+            const [inputText, setInputText] = useState("");
+            const [results, setResults] = useState([]);
+            const [loading, setLoading] = useState(false);
+            const [stats, setStats] = useState({ total: 0, es: 0, en: 0, esPct: 0, enPct: 0 });
+
+            const extractCleanTitle = (text) => {
+                let clean = text.trim().replace(/^"|"$/g, '');
+                const titleMatch = clean.match(/\(\d{4}\)\.?\s+([^\.]+)/);
+                if (titleMatch && titleMatch[1]) return clean; 
+                return clean;
+            };
+
+            const detectLanguage = (rawText) => {
+                const cleanTitle = extractCleanTitle(rawText);
+                const textForAnalysis = cleanTitle.replace(/\(.*?\)/g, "").toLowerCase();
+
+                const enStopWords = new Set([
+                    'the', 'of', 'and', 'in', 'to', 'a', 'is', 'that', 'for', 'on', 'are', 'with', 'as', 
+                    'by', 'be', 'it', 'or', 'from', 'an', 'at', 'which', 'this', 'but', 'not', 'can', 
+                    'all', 'has', 'have', 'new', 'their', 'journal', 'review', 'science', 'research',
+                    'abstract', 'introduction', 'results', 'discussion', 'materials', 'methods', 'edition', 'press'
+                ]);
+
+                const esStopWords = new Set([
+                    'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'y', 'o', 'de', 'del', 'al', 
+                    'en', 'para', 'por', 'con', 'su', 'sus', 'es', 'son', 'como', 'más', 'pero', 'sin', 
+                    'sobre', 'este', 'esta', 'entre', 'cuando', 'todo', 'también', 'durante', 'revista',
+                    'investigación', 'análisis', 'estudio', 'introducción', 'resultados', 'discusión', 'edición', 'editorial'
+                ]);
+
+                const tokens = textForAnalysis.replace(/[.,:;¿?¡!"]/g, '').split(/\s+/).filter(t => t.length > 1); 
+
+                let enScore = 0;
+                let esScore = 0;
+
+                tokens.forEach(token => {
+                    if (enStopWords.has(token)) enScore += 2;
+                    if (esStopWords.has(token)) esScore += 2;
+                    if (token.endsWith('tion') || token.endsWith('ing') || token.endsWith('ment')) enScore += 0.5;
+                    if (token.endsWith('ción') || token.endsWith('dad') || token.endsWith('ente')) esScore += 0.5;
+                });
+
+                const hasLatinChars = /[áéíóúñüÁÉÍÓÚÑÜ¿¡]/.test(textForAnalysis);
+                if (hasLatinChars) esScore += 5;
+
+                let detectedLang = 'Inglés';
+                if (esScore > enScore) {
+                    detectedLang = 'Español';
+                } else if (hasLatinChars && esScore >= (enScore - 3)) {
+                    detectedLang = 'Español';
+                }
+
+                return { lang: detectedLang, cleanText: cleanTitle };
+            };
+
+            const processData = () => {
+                setLoading(true);
+                setTimeout(() => {
+                    const ignoredHeaders = new Set(['referencias', 'references', 'bibliografía', 'bibliografia', 'bibliography', 'obras citadas', 'works cited', 'referencia']);
+
+                    // 1. Dividir por líneas
+                    let rawLines = inputText.split('\n').filter(line => line.trim().length > 0);
+
+                    // 2. Filtrar encabezados
+                    rawLines = rawLines.filter(line => {
+                        const cleanCheck = line.trim().toLowerCase().replace(/[:"']/g, '');
+                        return !ignoredHeaders.has(cleanCheck);
+                    });
+
+                    // 3. (OPCIONAL) Lógica inteligente para unir líneas rotas al copiar/pegar
+                    // Si una línea NO empieza con mayúscula o comillas, probablemente es continuación de la anterior.
+                    // Esto ayuda si el usuario pegó texto plano mal formateado.
+                    const mergedLines = [];
+                    rawLines.forEach((line) => {
+                        const trimmed = line.trim();
+                        // Heurística simple: Si la línea empieza con minúscula, únela a la anterior.
+                        const startsWithLowerCase = /^[a-z]/.test(trimmed);
+                        
+                        if (mergedLines.length > 0 && startsWithLowerCase) {
+                            mergedLines[mergedLines.length - 1] += " " + trimmed;
+                        } else {
+                            mergedLines.push(trimmed);
+                        }
+                    });
+
+                    const processed = mergedLines.map((line, index) => {
+                        const analysis = detectLanguage(line);
+                        return { id: index, original: line, clean: analysis.cleanText, lang: analysis.lang };
+                    });
+
+                    const total = processed.length;
+                    const esCount = processed.filter(r => r.lang === 'Español').length;
+                    const enCount = processed.filter(r => r.lang === 'Inglés').length;
+                    
+                    setStats({
+                        total: total,
+                        es: esCount,
+                        en: enCount,
+                        esPct: total > 0 ? ((esCount / total) * 100).toFixed(1) : 0,
+                        enPct: total > 0 ? ((enCount / total) * 100).toFixed(1) : 0
+                    });
+
+                    setResults(processed);
+                    setLoading(false);
+                }, 500);
+            };
+
+            const handleFileUpload = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (evt) => {
+                    const bstr = evt.target.result;
+                    const wb = XLSX.read(bstr, { type: 'binary' });
+                    const wsname = wb.SheetNames[0];
+                    const ws = wb.Sheets[wsname];
+                    const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
+                    
+                    // CORRECCIÓN CRÍTICA:
+                    // 1. Flatten convierte la matriz en lista simple.
+                    // 2. Map busca celdas de texto y REEMPLAZA los saltos de línea internos (\r\n) por espacios.
+                    // Esto evita que una celda de Excel se parta en dos referencias.
+                    const textData = data.flat()
+                        .filter(cell => cell && typeof cell === 'string')
+                        .map(cell => cell.replace(/[\r\n]+/g, ' ')) 
+                        .join('\n');
+                        
+                    setInputText(textData);
+                };
+                reader.readAsBinaryString(file);
+            };
+
+            const downloadExcel = () => {
+                const ws = XLSX.utils.json_to_sheet(results.map(r => ({
+                    "Referencia Original": r.original,
+                    "Título Limpio": r.clean,
+                    "Idioma Detectado": r.lang
+                })));
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, ws, "Resultados");
+                XLSX.writeFile(wb, "Analisis_Referencias.xlsx");
+            };
+
+            return (
+                <div className="space-y-6 animate-fade-in">
+                    <div className="bg-white p-6 rounded-lg shadow-md">
+                        <h2 className="text-xl font-bold mb-4 text-blue-800">1. Analizador de Idioma de Referencias</h2>
+                        <p className="mb-4 text-gray-600 text-sm">Sube tu Excel. El sistema corregirá automáticamente referencias cortadas por saltos de línea.</p>
+                        
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                            <textarea className="w-full h-32 p-3 border rounded focus:ring-2 focus:ring-blue-500 text-sm"
+                                placeholder="Pega aquí tus referencias..." value={inputText} onChange={(e) => setInputText(e.target.value)} />
+                            <div className="border-2 border-dashed border-gray-300 rounded-lg h-32 flex flex-col items-center justify-center bg-gray-50 hover:bg-gray-100 transition relative">
+                                <input type="file" accept=".xlsx, .xls, .csv" onChange={handleFileUpload} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
+                                <span className="text-blue-600 font-medium">Subir Excel (.xlsx)</span>
+                            </div>
+                        </div>
+
+                        <div className="flex gap-4">
+                            <button onClick={processData} disabled={!inputText || loading} className={`flex-1 py-2 px-4 rounded font-bold text-white transition ${!inputText || loading ? 'bg-gray-400' : 'bg-blue-600 hover:bg-blue-700'}`}>
+                                {loading ? 'Analizando...' : 'Analizar Idiomas'}
+                            </button>
+                            {results.length > 0 && (
+                                <button onClick={downloadExcel} className="flex-none py-2 px-4 rounded font-bold text-green-700 border border-green-600 hover:bg-green-50">Descargar Excel</button>
+                            )}
+                        </div>
+                    </div>
+
+                    {results.length > 0 && (
+                        <div className="animate-fade-in">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+                                <div className="bg-white p-4 rounded-lg shadow border-l-4 border-gray-500 flex flex-col items-center justify-center">
+                                    <span className="text-3xl font-bold text-gray-700">{stats.total}</span>
+                                    <span className="text-xs text-gray-500 uppercase font-bold tracking-wide">Total Referencias</span>
+                                </div>
+                                <div className="bg-white p-4 rounded-lg shadow border-l-4 border-green-500 flex flex-col items-center justify-center">
+                                    <span className="text-3xl font-bold text-green-600">{stats.esPct}%</span>
+                                    <span className="text-xs text-green-600 uppercase font-bold tracking-wide">Español ({stats.es})</span>
+                                </div>
+                                <div className="bg-white p-4 rounded-lg shadow border-l-4 border-blue-500 flex flex-col items-center justify-center">
+                                    <span className="text-3xl font-bold text-blue-600">{stats.enPct}%</span>
+                                    <span className="text-xs text-blue-600 uppercase font-bold tracking-wide">Inglés ({stats.en})</span>
+                                </div>
+                            </div>
+                            
+                            <div className="w-full h-4 bg-gray-200 rounded-full overflow-hidden flex mb-6 shadow-inner">
+                                <div className="h-full bg-green-500 transition-all duration-1000" style={{ width: `${stats.esPct}%` }} title={`Español: ${stats.esPct}%`}></div>
+                                <div className="h-full bg-blue-500 transition-all duration-1000" style={{ width: `${stats.enPct}%` }} title={`Inglés: ${stats.enPct}%`}></div>
+                            </div>
+
+                            <div className="bg-white p-6 rounded-lg shadow-md overflow-x-auto">
+                                <h3 className="text-lg font-bold mb-4 text-gray-700">Detalle de Resultados</h3>
+                                <table className="min-w-full divide-y divide-gray-200 table-auto w-full">
+                                    <thead className="bg-gray-50">
+                                        <tr>
+                                            <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase w-3/4">Referencia</th>
+                                            <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase w-1/4">Idioma</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="bg-white divide-y divide-gray-200">
+                                        {results.map((r) => (
+                                            <tr key={r.id} className="hover:bg-gray-50">
+                                                <td className="px-6 py-4 text-sm text-gray-900 whitespace-pre-wrap leading-relaxed">{r.original}</td>
+                                                <td className="px-6 py-4 whitespace-nowrap align-top">
+                                                    <span className={`px-3 py-1 inline-flex text-xs leading-5 font-bold rounded-full ${r.lang === 'Español' ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'}`}>
+                                                        {r.lang}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        // ==========================================
+        // 2. COTIZADOR DE LIBROS
+        // ==========================================
+        const CotizadorLibros = () => {
+            const [isbn, setIsbn] = useState('');
+            const [titulo, setTitulo] = useState('');
+            const [autor, setAutor] = useState('');
+            const [intervalo, setIntervalo] = useState(3);
+            const [bookfinder, setBookfinder] = useState(true);
+            const [buscalibre, setBuscalibre] = useState(true);
+            const [progress, setProgress] = useState(null);
+
+            const buscarLibro = async () => {
+                if (!isbn && !titulo) { alert('Ingresa al menos ISBN o título'); return; }
+                const sitios = [];
+                if (bookfinder) sitios.push('bookfinder');
+                if (buscalibre) sitios.push('buscalibre');
+                if (sitios.length === 0) { alert('Selecciona al menos un sitio'); return; }
+                
+                const isbnLimpio = isbn.replace(/[-\s]/g, '');
+                const urls = {
+                    bookfinder: isbnLimpio ? `https://www.bookfinder.com/search/?isbn=${isbnLimpio}&mode=basic&st=sr&ac=qr` : `https://www.bookfinder.com/search/?author=${encodeURIComponent(autor)}&title=${encodeURIComponent(titulo)}&mode=basic&st=sr&ac=qr`,
+                    buscalibre: isbnLimpio ? `https://www.buscalibre.cl/libros/search?q=${isbnLimpio}` : `https://www.buscalibre.cl/libros/search?q=${encodeURIComponent(titulo + ' ' + autor)}`
+                };
+                
+                setProgress({ current: 0, total: sitios.length });
+                for (let i = 0; i < sitios.length; i++) {
+                    setProgress({ current: i + 1, total: sitios.length, sitio: sitios[i] });
+                    window.open(urls[sitios[i]], '_blank');
+                    if (i < sitios.length - 1) await new Promise(r => setTimeout(r, intervalo * 1000));
+                }
+                setTimeout(() => setProgress(null), 3000);
+            };
+
+            return (
+                <div className="space-y-4 animate-fade-in bg-white p-6 rounded-lg shadow-md">
+                    <h2 className="text-xl font-bold mb-4 text-orange-700">2. Cotizador de Libros</h2>
+                    <div>
+                        <label className="block font-semibold mb-1 text-gray-700">ISBN</label>
+                        <input type="text" value={isbn} onChange={(e) => setIsbn(e.target.value)} placeholder="9788491050391" className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-blue-400 outline-none" />
+                    </div>
+                    <div className="grid grid-cols-2 gap-4">
+                        <div>
+                            <label className="block font-semibold mb-1 text-gray-700">Título</label>
+                            <input type="text" value={titulo} onChange={(e) => setTitulo(e.target.value)} placeholder="Ej: Cien años..." className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-blue-400 outline-none" />
+                        </div>
+                        <div>
+                            <label className="block font-semibold mb-1 text-gray-700">Autor</label>
+                            <input type="text" value={autor} onChange={(e) => setAutor(e.target.value)} placeholder="Ej: García Márquez" className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-blue-400 outline-none" />
+                        </div>
+                    </div>
+                    <div className="bg-orange-50 rounded-lg p-4 border border-orange-100">
+                        <h3 className="font-bold text-orange-800 mb-2 text-sm uppercase">Sitios de Búsqueda</h3>
+                        <div className="flex gap-6">
+                            <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={bookfinder} onChange={(e) => setBookfinder(e.target.checked)} className="w-4 h-4 text-blue-600" />BookFinder</label>
+                            <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={buscalibre} onChange={(e) => setBuscalibre(e.target.checked)} className="w-4 h-4 text-blue-600" />BuscaLibre Chile</label>
+                        </div>
+                    </div>
+                    <div className="flex items-center gap-4">
+                        <span className="font-bold text-gray-600">Intervalo pestañas: {intervalo}s</span>
+                        <input type="range" min="2" max="10" value={intervalo} onChange={(e) => setIntervalo(parseInt(e.target.value))} className="flex-1 accent-blue-600" />
+                    </div>
+                    <button onClick={buscarLibro} className="w-full bg-orange-600 hover:bg-orange-700 text-white font-bold py-3 rounded-lg shadow transition transform active:scale-95 flex items-center justify-center gap-2">
+                        <SearchIcon /> Buscar Precios
+                    </button>
+                    {progress && (
+                        <div className="bg-blue-50 border border-blue-300 rounded-lg p-4">
+                            <p className="font-semibold mb-2 text-blue-800">{progress.current === progress.total ? '✅ Completado' : `Abriendo ${progress.sitio}... (${progress.current}/${progress.total})`}</p>
+                            <div className="w-full bg-blue-200 rounded-full h-2">
+                                <div className="bg-blue-600 h-2 rounded-full transition-all duration-300" style={{ width: `${(progress.current / progress.total) * 100}%` }} />
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        // ==========================================
+        // 3. VERIFICADOR DOI
+        // ==========================================
+        const VerificadorDOI = () => {
+            const [dois, setDois] = useState('');
+            const [loading, setLoading] = useState(false);
+            const [resultados, setResultados] = useState([]);
+
+            const verificar = async () => {
+                if (!dois.trim()) { alert('Ingresa al menos un DOI'); return; }
+                setLoading(true); setResultados([]);
+                const doiList = dois.split(',').map(d => d.trim().replace('https://doi.org/', '').replace('http://dx.doi.org/', ''));
+                
+                const batchResults = [];
+                for (const cleanDoi of doiList) {
+                    const fuentes = { unpaywall: null, crossref: null, doiorg: null };
+                    try {
+                        const res = await fetch(`https://api.unpaywall.org/v2/${cleanDoi}?email=pablo.coronel@pucv.cl`);
+                        if (res.ok) {
+                            const data = await res.json();
+                            fuentes.unpaywall = { 
+                                estado: data.is_oa ? 'open' : 'closed', 
+                                detalle: data.is_oa ? `Abierto (${data.oa_status})` : 'Cerrado',
+                                confianza: data.is_oa ? 'alta' : 'media'
+                            };
+                        } else { fuentes.unpaywall = { estado: 'error', detalle: 'DOI no encontrado' }; }
+                    } catch (err) { fuentes.unpaywall = { estado: 'error', detalle: 'Error de conexión' }; }
+
+                    try {
+                        const res = await fetch(`https://api.crossref.org/works/${cleanDoi}`);
+                        if (res.ok) {
+                            const data = await res.json();
+                            const licencia = data.message.license || [];
+                            const esOpenAccess = licencia.some(l => l.URL && (l.URL.includes('creativecommons.org') || l.URL.includes('open')));
+                            fuentes.crossref = { 
+                                estado: esOpenAccess ? 'open' : 'unknown', 
+                                detalle: esOpenAccess ? 'Licencia abierta detectada' : 'Sin licencia abierta visible',
+                                confianza: esOpenAccess ? 'alta' : 'baja'
+                            };
+                        } else { fuentes.crossref = { estado: 'error', detalle: 'DOI no encontrado' }; }
+                    } catch (err) { fuentes.crossref = { estado: 'error', detalle: 'Error de conexión' }; }
+
+                    fuentes.doiorg = { estado: 'manual', detalle: 'Haz clic para verificar manualmente', url: `https://doi.org/${cleanDoi}` };
+
+                    const estados = [fuentes.unpaywall?.estado, fuentes.crossref?.estado].filter(e => e === 'open' || e === 'closed');
+                    let conclusion = { tipo: 'warning', mensaje: '⚠️ Resultados contradictorios' };
+                    
+                    if (estados.filter(e => e === 'open').length >= 1 && estados.filter(e => e === 'closed').length === 0) {
+                        conclusion = { tipo: 'open', mensaje: '✅ ACCESO ABIERTO' };
+                    } else if (estados.filter(e => e === 'closed').length >= 2) {
+                        conclusion = { tipo: 'closed', mensaje: '🔒 ACCESO CERRADO' };
+                    } else if (fuentes.unpaywall?.estado === 'closed' && fuentes.crossref?.estado === 'unknown') {
+                        conclusion = { tipo: 'warning', mensaje: '⚠️ Probablemente Cerrado' };
+                    }
+
+                    batchResults.push({ doi: cleanDoi, fuentes, conclusion });
+                }
+                setResultados(batchResults);
+                setLoading(false);
+            };
+
+            return (
+                <div className="space-y-6 animate-fade-in bg-white p-6 rounded-lg shadow-md">
+                     <h2 className="text-xl font-bold mb-4 text-purple-800">3. Verificador DOI (Multi-Fuente)</h2>
+                    <div className="bg-purple-50 p-4 rounded-lg border border-purple-100">
+                        <label className="block font-semibold mb-2 text-purple-900">DOIs (separados por comas)</label>
+                        <input type="text" value={dois} onChange={(e) => setDois(e.target.value)} placeholder="Ej: 10.1038/nature12373, 10.1126/science.abc1234" className="w-full p-3 border-2 border-purple-200 rounded-lg focus:outline-none focus:border-purple-500" onKeyPress={(e) => e.key === 'Enter' && verificar()} />
+                        <p className="text-xs text-purple-600 mt-2">✨ Consulta: Unpaywall, CrossRef y doi.org</p>
+                    </div>
+                    <button onClick={verificar} disabled={loading} className="w-full bg-purple-600 hover:bg-purple-700 disabled:bg-gray-400 text-white font-bold py-3 rounded-lg shadow transition transform active:scale-95 flex justify-center gap-2">
+                        {loading ? '🔄 Consultando...' : <span>🔍 Verificar Acceso (Batch)</span>}
+                    </button>
+                    {resultados.map((res, idx) => (
+                        <div key={idx} className="bg-white p-4 rounded-lg shadow border border-gray-200 mt-4">
+                            <h4 className="font-bold text-gray-800 mb-2">DOI: {res.doi}</h4>
+                            <div className={`p-3 rounded-lg text-center font-bold mb-3 ${res.conclusion.tipo === 'open' ? 'bg-green-100 text-green-800 border border-green-400' : res.conclusion.tipo === 'closed' ? 'bg-red-100 text-red-800 border border-red-400' : 'bg-yellow-100 text-yellow-800 border border-yellow-400'}`}>{res.conclusion.mensaje}</div>
+                            <div className="space-y-2 text-sm">
+                                <div className="flex justify-between items-center"><span className="font-semibold">Unpaywall:</span><span className={`px-2 py-1 rounded ${res.fuentes.unpaywall?.estado === 'open' ? 'bg-green-200' : res.fuentes.unpaywall?.estado === 'closed' ? 'bg-red-200' : 'bg-gray-200'}`}>{res.fuentes.unpaywall?.detalle}</span></div>
+                                <div className="flex justify-between items-center"><span className="font-semibold">CrossRef:</span><span className={`px-2 py-1 rounded ${res.fuentes.crossref?.estado === 'open' ? 'bg-green-200' : res.fuentes.crossref?.estado === 'unknown' ? 'bg-yellow-200' : 'bg-gray-200'}`}>{res.fuentes.crossref?.detalle}</span></div>
+                                <div className="flex justify-between items-center"><span className="font-semibold">DOI.org:</span><a href={res.fuentes.doiorg.url} target="_blank" className="px-2 py-1 rounded bg-blue-200 text-blue-800 hover:bg-blue-300">Abrir manual</a></div>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            );
+        };
+
+        // ==========================================
+        // 4. GENERADOR DE CITACIONES
+        // ==========================================
+        const GeneradorCitaciones = () => {
+            const [doi, setDoi] = useState('');
+            const [isbn, setIsbn] = useState('');
+            const [titulo, setTitulo] = useState('');
+            const [autor, setAutor] = useState('');
+            const [anio, setAnio] = useState('');
+            const [containerTitle, setContainerTitle] = useState(''); 
+            const [volumen, setVolumen] = useState('');
+            const [numero, setNumero] = useState('');
+            const [paginas, setPaginas] = useState('');
+            const [doiCompleto, setDoiCompleto] = useState('');
+            const [resourceType, setResourceType] = useState('article'); 
+            const [estilo, setEstilo] = useState('APA');
+            const [citaGenerada, setCitaGenerada] = useState('');
+            const [loading, setLoading] = useState(false);
+            const [error, setError] = useState('');
+
+            const fetchMetadata = async () => {
+                setLoading(true); setError('');
+                if (doi.trim()) {
+                    const cleanDoi = doi.trim().replace('https://doi.org/', '').replace('http://dx.doi.org/', '');
+                    try {
+                        const res = await fetch(`https://api.crossref.org/works/${cleanDoi}`);
+                        if (!res.ok) throw new Error('DOI no encontrado');
+                        const data = await res.json();
+                        const message = data.message;
+                        setTitulo(message.title[0] || '');
+                        setAutor(message.author ? message.author.map(a => `${a.family}${a.given ? ', ' + a.given.split(' ').map(g => g[0] + '.').join(' ') : ''}`).join(' & ') : '');
+                        setAnio(message.published?.['date-parts']?.[0]?.[0]?.toString() || message.created['date-parts'][0][0].toString() || '');
+                        setContainerTitle(message['container-title']?.[0] || message.publisher || '');
+                        setVolumen(message.volume || '');
+                        setNumero(message.issue || '');
+                        setPaginas(message.page || '');
+                        setDoiCompleto(`https://doi.org/${message.DOI}` || '');
+                        setResourceType(message.type === 'book' || message.type === 'book-chapter' ? 'book' : 'article');
+                    } catch (err) { setError('Error: ' + err.message); }
+                } else if (isbn.trim()) {
+                    const cleanIsbn = isbn.trim().replace(/[-\s]/g, '');
+                    try {
+                        const res = await fetch(`https://www.googleapis.com/books/v1/volumes?q=isbn:${cleanIsbn}`);
+                        if (!res.ok) throw new Error('ISBN no encontrado');
+                        const data = await res.json();
+                        if (data.totalItems === 0) throw new Error('No resultados');
+                        const volumeInfo = data.items[0].volumeInfo;
+                        setTitulo(volumeInfo.title || '');
+                        setAutor(volumeInfo.authors?.join(' & ') || '');
+                        setAnio(volumeInfo.publishedDate?.split('-')[0] || '');
+                        setContainerTitle(volumeInfo.publisher || '');
+                        setPaginas(volumeInfo.pageCount?.toString() || '');
+                        const doiIdentifier = volumeInfo.industryIdentifiers?.find(id => id.type === 'DOI');
+                        setDoiCompleto(doiIdentifier ? `https://doi.org/${doiIdentifier.identifier}` : '');
+                        setResourceType('book');
+                        setVolumen(''); setNumero('');
+                    } catch (err) { setError('Error: ' + err.message); }
+                } else { setError('Ingresa DOI o ISBN'); }
+                setLoading(false);
+            };
+
+            const generarCita = () => {
+                if (!titulo || !autor || !anio) { setError('Completa autor, año y título'); return; }
+                setError('');
+                let cita = '';
+                if (estilo === 'APA') {
+                    if (resourceType === 'article') {
+                        const issueStr = numero ? `(${numero})` : '';
+                        const pagesStr = paginas ? `, ${paginas}` : '';
+                        const doiStr = doiCompleto ? ` ${doiCompleto}` : '';
+                        const volStr = volumen ? `, ${volumen}${issueStr}` : '';
+                        cita = `${autor} (${anio}). ${titulo}. ${containerTitle}${volStr}${pagesStr}.${doiStr}`;
+                    } else { 
+                        const doiStr = doiCompleto ? ` ${doiCompleto}` : '';
+                        cita = `${autor} (${anio}). ${titulo}. ${containerTitle}${doiStr}`;
+                    }
+                } else if (estilo === 'MLA') {
+                    if (resourceType === 'article') cita = `${autor}. "${titulo}." ${containerTitle}, vol. ${volumen}, no. ${numero}, ${anio}, pp. ${paginas}.`;
+                    else cita = `${autor}. ${titulo}. ${containerTitle}, ${anio}.`;
+                } else if (estilo === 'Chicago') {
+                    if (resourceType === 'article') cita = `${autor}. "${titulo}." ${containerTitle} ${volumen}, no. ${numero} (${anio}): ${paginas}.`;
+                    else cita = `${autor}. ${titulo}. ${containerTitle}: ${containerTitle}, ${anio}.`;
+                }
+                setCitaGenerada(cita);
+            };
+
+            return (
+                <div className="space-y-4 animate-fade-in bg-white p-6 rounded-lg shadow-md">
+                     <h2 className="text-xl font-bold mb-4 text-green-800">4. Generador de Citaciones</h2>
+                    <div className="grid grid-cols-2 gap-4">
+                        <div><label className="block font-semibold mb-1 text-gray-700">DOI</label><input type="text" value={doi} onChange={(e) => setDoi(e.target.value)} placeholder="Ej: 10.1038/nature..." className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-green-400 outline-none" /></div>
+                        <div><label className="block font-semibold mb-1 text-gray-700">ISBN</label><input type="text" value={isbn} onChange={(e) => setIsbn(e.target.value)} placeholder="Ej: 9788..." className="w-full p-3 border rounded-lg focus:ring-2 focus:ring-green-400 outline-none" /></div>
+                    </div>
+                    <button onClick={fetchMetadata} disabled={loading} className="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 rounded-lg disabled:bg-gray-400">{loading ? 'Cargando...' : 'Buscar Metadatos'}</button>
+                    {error && <p className="text-red-500 text-sm">{error}</p>}
+                    <hr className="my-2"/>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                         <div><label className="block text-sm font-bold text-gray-700">Título</label><input type="text" value={titulo} onChange={(e) => setTitulo(e.target.value)} className="w-full p-2 border rounded" /></div>
+                         <div><label className="block text-sm font-bold text-gray-700">Autor</label><input type="text" value={autor} onChange={(e) => setAutor(e.target.value)} className="w-full p-2 border rounded" /></div>
+                         <div><label className="block text-sm font-bold text-gray-700">Año</label><input type="text" value={anio} onChange={(e) => setAnio(e.target.value)} className="w-full p-2 border rounded" /></div>
+                         <div><label className="block text-sm font-bold text-gray-700">Revista/Editorial</label><input type="text" value={containerTitle} onChange={(e) => setContainerTitle(e.target.value)} className="w-full p-2 border rounded" /></div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-4 mt-2">
+                        <div><label className="block font-semibold mb-1">Tipo</label><select value={resourceType} onChange={(e) => setResourceType(e.target.value)} className="w-full p-2 border rounded bg-gray-50"><option value="article">Artículo</option><option value="book">Libro</option></select></div>
+                        <div><label className="block font-semibold mb-1">Estilo</label><select value={estilo} onChange={(e) => setEstilo(e.target.value)} className="w-full p-2 border rounded bg-gray-50"><option>APA</option><option>MLA</option><option>Chicago</option></select></div>
+                    </div>
+                    <button onClick={generarCita} className="w-full bg-green-800 hover:bg-green-900 text-white font-bold py-3 rounded-lg mt-4 shadow">Generar Citación</button>
+                    {citaGenerada && (
+                        <div className="bg-green-50 p-4 rounded-lg border border-green-200 mt-4">
+                            <h4 className="font-semibold text-green-800 mb-2">Citación ({estilo}):</h4>
+                            <p className="text-gray-700 font-mono text-sm bg-white p-2 rounded border">{citaGenerada}</p>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [activeTab, setActiveTab] = useState(1);
+            return (
+                <div className="min-h-screen p-4 md:p-8 max-w-7xl mx-auto">
+                    <header className="mb-8 text-center">
+                        <h1 className="text-3xl md:text-4xl font-extrabold text-slate-800 mb-2">Suite Bibliográfica PRO</h1>
+                        <p className="text-slate-500">Herramientas integradas para gestión académica</p>
+                    </header>
+
+                    <div className="bg-white rounded-xl shadow-xl overflow-hidden min-h-[600px] flex flex-col">
+                        <div className="flex flex-wrap border-b border-gray-200">
+                            {[ 
+                                { id: 1, label: '1. Analizador Referencias', color: 'blue' },
+                                { id: 2, label: '2. Cotizador Libros', color: 'orange' },
+                                { id: 3, label: '3. Verificador DOI', color: 'purple' },
+                                { id: 4, label: '4. Generador Citaciones', color: 'green' }
+                            ].map(tab => (
+                                <button key={tab.id} onClick={() => setActiveTab(tab.id)}
+                                    className={`flex-1 py-4 px-6 text-center font-semibold transition-colors duration-200
+                                    ${activeTab === tab.id ? `bg-${tab.color}-50 text-${tab.color}-700 border-b-2 border-${tab.color}-600` : 'text-gray-600 hover:bg-gray-50'}`}>
+                                    {tab.label}
+                                </button>
+                            ))}
+                        </div>
+                        <div className="p-6 flex-1 bg-slate-50">
+                            {activeTab === 1 && <AnalizadorReferencias />}
+                            {activeTab === 2 && <CotizadorLibros />}
+                            {activeTab === 3 && <VerificadorDOI />}
+                            {activeTab === 4 && <GeneradorCitaciones />}
+                        </div>
+                    </div>
+                    <footer className="mt-8 text-center text-gray-400 text-sm">
+                        &copy; 2025 Suite Bibliográfica PRO - Versión Full Width
+                    </footer>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
